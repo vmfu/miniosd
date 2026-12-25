@@ -5,9 +5,11 @@ acceptance). Everything is drawn on a Canvas in the Bahnschrift font, each value
 right-aligned cell, with 60-second sparklines for GPU load, VRAM fill and CPU load.
 
 Sensors are read in-process: NVIDIA NVML (the nvidia-smi backend), GetSystemTimes and
-GlobalMemoryStatusEx; the metrics line is one HTTP GET per second to the configured URL.
-No helper processes, no CUDA context, one redraw per second - the only GPU cost is DWM
-compositing one small window when its content changes.
+GlobalMemoryStatusEx; the metrics line is scraped by a low-priority background thread (one
+HTTP GET per second, backing off when the endpoint is down). No helper processes, no CUDA
+context, no hooks, no kernel driver; one redraw per second - the only GPU cost is DWM
+compositing one small window when its content changes. The UI thread runs at the lowest
+priority (normal while Alt is held), so a game or a busy lane always wins the core.
 
 Colour scale per value, blue (idle / empty / cold) -> red (busy / full / hot), continuous:
   GPU load 0 -> 100 %      VRAM fill 0 -> 100 %      GPU clock 210 -> 2850 MHz (a clock stuck
@@ -16,19 +18,21 @@ Colour scale per value, blue (idle / empty / cold) -> red (busy / full / hot), c
 Not shown: CPU temperature (needs a kernel driver) and game FPS (needs ETW or a hook).
 
 Mouse: the window is click-through at all times, so it never blocks what lies under it;
-hold Alt and the clicks land on the overlay - Alt+drag moves it (position remembered),
-Alt+right-click hides it (1st time 1 min, 2nd 30 min, 3rd and later 3 h; the counter resets
-once it has reappeared on its own), Alt+double-click quits. Ctrl+Alt+O brings it back at once.
+hold Alt and the clicks land on the overlay (Alt is tracked through raw input, no polling) -
+Alt+drag moves it (position remembered), Alt+right-click hides it (1st time 1 min, 2nd
+30 min, 3rd and later 3 h; the counter resets once it has reappeared on its own),
+Alt+double-click quits. Ctrl+Alt+O brings it back at once.
 Full-screen games: while a full-screen (non-maximized) window is in front the overlay hides
 itself and idles, because a layered window over a borderless game makes DWM compose every
 frame; it returns on its own when the game is left.
 
 Config: %APPDATA%\\MiniOSD\\miniosd.ini (window position, [metrics] url / fields / template).
 Launch hidden through Task Scheduler: conhost.exe --headless python3.exe <this file>.
-  --once      one frame to stdout with colours (layout check, no window)
-  --selftest  font, hotkey, click-through toggle, hide escalation, metrics parsing
+  --once            one frame to stdout with colours (layout check, no window)
+  --selftest        font, hotkey, raw input, priority, click-through toggle, hide steps, metrics
+  --bench SECONDS   run the real overlay for SECONDS and print tick cadence and CPU cost
 """
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 import colorsys
 import configparser
@@ -37,6 +41,7 @@ import ctypes.wintypes as wt
 import os
 import re
 import sys
+import threading
 import time
 import urllib.request
 from collections import deque
@@ -45,7 +50,6 @@ import tkinter as tk
 import tkinter.font as tkfont
 
 INTERVAL_MS = 1000
-ALT_POLL_MS = 50
 MARGIN = 8
 FONT = ("Bahnschrift", 10, "normal")
 KEY = "#000000"                      # transparent colour key = no background at all
@@ -58,13 +62,19 @@ SPARK_PTS = 60
 LWA_COLORKEY, LWA_ALPHA = 0x1, 0x2
 WS_EX_TRANSPARENT, GWL_EXSTYLE = 0x20, -20
 HWND_MESSAGE = -3
-WM_HOTKEY = 0x0312
+WM_HOTKEY, WM_INPUT = 0x0312, 0x00FF
+WM_KEYDOWN, WM_SYSKEYDOWN = 0x100, 0x104
+RID_INPUT = 0x10000003
+RIM_TYPEKEYBOARD = 1
+RIDEV_INPUTSINK = 0x00000100
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
 VK_MENU, VK_O = 0x12, 0x4F
 HOTKEY_ID = 1
+THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL = -2, 0
 
 DEFAULT_INI = """[metrics]
-# One HTTP GET per second; the line disappears when the endpoint does not answer.
+# Scraped by a background thread: one GET per second while the endpoint answers,
+# backing off to 2, 5 and 10 s between attempts while it does not. Delete url to disable.
 url = http://127.0.0.1:1234/metrics
 # fetched values: name = regex with one capture group (a number), matched against the body
 busy = ^llamacpp:requests_processing(?:\\{[^}]*\\})?\\s+([0-9.eE+-]+)
@@ -90,12 +100,12 @@ except Exception:
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
-dwmapi = ctypes.WinDLL("dwmapi")
-dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
-dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
 shell32 = ctypes.WinDLL("shell32")
+dwmapi = ctypes.WinDLL("dwmapi")
 shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
 shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
 QUNS_RUNNING_D3D_FULL_SCREEN = 3
 try:
     user32.SetWindowLongPtrW.restype = ctypes.c_void_p
@@ -109,6 +119,15 @@ except AttributeError:                                # 32-bit Python
     user32.GetWindowLongW.restype = ctypes.c_uint32
     user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
     set_style, get_style = user32.SetWindowLongW, user32.GetWindowLongW
+k32.GetCurrentThread.restype = wt.HANDLE
+k32.SetThreadPriority.argtypes = [wt.HANDLE, ctypes.c_int]
+k32.GetThreadPriority.argtypes = [wt.HANDLE]
+k32.GetThreadPriority.restype = ctypes.c_int
+
+
+def low_priority(low=True):
+    """This thread yields to everything: the lowest priority, normal again when `low` is False."""
+    k32.SetThreadPriority(k32.GetCurrentThread(), THREAD_PRIORITY_LOWEST if low else THREAD_PRIORITY_NORMAL)
 
 
 def log(msg):
@@ -209,9 +228,13 @@ def ram():
 
 SAFE_FUNCS = {"float": float, "int": int, "round": round, "min": min, "max": max}   # names allowed in ini expressions
 
+
 class Metrics:
-    """Values scraped from an HTTP endpoint: fetched by regex, derived by Python
-    expressions over a sliding window of deltas, rendered by an f-string template."""
+    """Values scraped from an HTTP endpoint by a background thread: fetched by regex,
+    derived by Python expressions over a sliding window of deltas, rendered by an
+    f-string template. The UI thread only reads `text`."""
+
+    BACKOFF = (1.0, 2.0, 5.0, 10.0)
 
     def __init__(self, cfg):
         self.url = cfg.get("url", "").strip()
@@ -230,17 +253,36 @@ class Metrics:
                 self.fetch[key] = re.compile(val, re.MULTILINE)
         self.history = deque()          # (time, {name: value})
         self.text = None
+        self.paused = False
+        self.failures = 0
+        self.thread = None
+
+    def start(self):
+        if self.url and self.template is not None and self.thread is None:
+            self.thread = threading.Thread(target=self._loop, name="miniosd-metrics", daemon=True)
+            self.thread.start()
+
+    def _loop(self):
+        low_priority()
+        while True:
+            if self.paused:
+                time.sleep(1.0)
+                continue
+            ok = self.poll()
+            self.failures = 0 if ok else min(self.failures + 1, len(self.BACKOFF) - 1)
+            time.sleep(1.0 if ok else self.BACKOFF[self.failures])
 
     def poll(self):
+        """One scrape; True when the endpoint answered. Never called from the UI thread."""
         if not self.url or self.template is None:
-            return
+            return False
         try:
             with urllib.request.urlopen(self.url, timeout=1.0) as r:
                 body = r.read().decode("utf-8", "replace")
         except Exception:
             self.text = None
             self.history.clear()
-            return
+            return False
         now = time.time()
         vals = {}
         for name, rx in self.fetch.items():
@@ -262,6 +304,7 @@ class Metrics:
             self.text = eval("f" + repr(self.template), {"__builtins__": {}, **SAFE_FUNCS}, out)
         except Exception as e:
             self.text = f"metrics template error: {e}"
+        return True
 
 
 # ----------------------------------------------------------------- configuration
@@ -281,6 +324,11 @@ def load_ini():
             f.write(DEFAULT_INI)
     cp.read(INI, encoding="utf-8")
     return cp
+
+
+def metrics_from(cp):
+    """The [metrics] section, or an empty one when it is absent (no metrics line)."""
+    return Metrics(cp["metrics"] if cp.has_section("metrics") else configparser.ConfigParser()["none"])
 
 
 def load_pos(cp):
@@ -318,17 +366,39 @@ def build_frame(gpu, cpu, metrics, first=False):
     return values, series, metrics.text
 
 
-# ----------------------------------------------------------------- hotkey receiver
+# ----------------------------------------------------------------- message window: hotkey + raw input
 
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
 
 
-class Hotkey:
-    """Ctrl+Alt+O -> callback, through a message-only window with its own wndproc."""
+class RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [("usUsagePage", wt.USHORT), ("usUsage", wt.USHORT), ("dwFlags", wt.DWORD), ("hwndTarget", wt.HWND)]
 
-    def __init__(self, callback):
-        self.callback = callback
+
+class RAWINPUTHEADER(ctypes.Structure):
+    _fields_ = [("dwType", wt.DWORD), ("dwSize", wt.DWORD), ("hDevice", wt.HANDLE), ("wParam", wt.WPARAM)]
+
+
+class RAWKEYBOARD(ctypes.Structure):
+    _fields_ = [("MakeCode", wt.USHORT), ("Flags", wt.USHORT), ("Reserved", wt.USHORT),
+                ("VKey", wt.USHORT), ("Message", wt.UINT), ("ExtraInformation", wt.ULONG)]
+
+
+class RAWINPUT(ctypes.Structure):
+    class _Data(ctypes.Union):
+        _fields_ = [("keyboard", RAWKEYBOARD), ("mouse", ctypes.c_ubyte * 64)]
+    _fields_ = [("header", RAWINPUTHEADER), ("data", _Data)]
+
+
+class MsgWindow:
+    """A message-only window with its own wndproc: Ctrl+Alt+O (RegisterHotKey) and Alt
+    presses (raw keyboard input, RIDEV_INPUTSINK) reach the overlay as messages - no polling."""
+
+    def __init__(self, on_hotkey, on_alt):
+        self.on_hotkey, self.on_alt = on_hotkey, on_alt
         self.hwnd = None
+        self.hotkey_ok = False
+        self.rawinput_ok = False
         self._proc = WNDPROC(self._wndproc)
         class WNDCLASS(ctypes.Structure):
             _fields_ = [("style", wt.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
@@ -346,20 +416,34 @@ class Hotkey:
         user32.DefWindowProcW.restype = ctypes.c_ssize_t
         user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
         user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
-        wc = WNDCLASS(lpfnWndProc=self._proc, lpszClassName="MiniOSDHotkey",
-                      hInstance=k32.GetModuleHandleW(None))
+        user32.GetRawInputData.argtypes = [wt.HANDLE, wt.UINT, ctypes.c_void_p, ctypes.POINTER(wt.UINT), wt.UINT]
+        user32.GetRawInputData.restype = wt.UINT
+        user32.RegisterRawInputDevices.argtypes = [ctypes.POINTER(RAWINPUTDEVICE), wt.UINT, wt.UINT]
+        wc = WNDCLASS(lpfnWndProc=self._proc, lpszClassName="MiniOSDMsg", hInstance=k32.GetModuleHandleW(None))
         user32.RegisterClassW(ctypes.byref(wc))
-        self.hwnd = user32.CreateWindowExW(0, "MiniOSDHotkey", "MiniOSDHotkey", 0, 0, 0, 0, 0,
+        self.hwnd = user32.CreateWindowExW(0, "MiniOSDMsg", "MiniOSDMsg", 0, 0, 0, 0, 0,
                                            ctypes.c_void_p(HWND_MESSAGE), None, wc.hInstance, None)
-        self.ok = bool(user32.RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_O))
+        self.hotkey_ok = bool(user32.RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_O))
+        rid = RAWINPUTDEVICE(1, 6, RIDEV_INPUTSINK, self.hwnd)        # generic desktop / keyboard
+        self.rawinput_ok = bool(user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)))
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_HOTKEY and wparam == HOTKEY_ID:
             try:
-                self.callback()
+                self.on_hotkey()
             except Exception:
                 pass
             return 0
+        if msg == WM_INPUT:
+            size = wt.UINT(ctypes.sizeof(RAWINPUT))
+            data = RAWINPUT()
+            if user32.GetRawInputData(ctypes.c_void_p(lparam), RID_INPUT, ctypes.byref(data), ctypes.byref(size),
+                                      ctypes.sizeof(RAWINPUTHEADER)) == ctypes.sizeof(RAWINPUT) \
+                    and data.header.dwType == RIM_TYPEKEYBOARD and data.data.keyboard.VKey == VK_MENU:
+                try:
+                    self.on_alt(data.data.keyboard.Message in (WM_KEYDOWN, WM_SYSKEYDOWN))
+                except Exception:
+                    pass
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def close(self):
@@ -422,9 +506,10 @@ class Overlay:
         self.hide_count = 0
         self.show_job = None
         self.auto_hidden = False
+        self.alt_down = False
         self.click_through = None
         self.hwnd = None
-        self.hotkey = None
+        self.msg = None
         self.width = max(self.w1, self.w2, self.wm) + self.pad
 
     def _row(self, y_top, cells):
@@ -454,18 +539,23 @@ class Overlay:
         return w
 
     def attach_window(self):
-        """After the root is on screen: take the real HWND, apply key colour + alpha and
-        register the hotkey; call again after every withdraw/deiconify."""
+        """After the root is on screen: take the real HWND, apply key colour + alpha, the
+        click-through state and register the message window; call again after every
+        withdraw/deiconify."""
         self.hwnd = user32.GetParent(self.root.winfo_id())
         self.style()
-        self.set_click_through(self.click_through if self.click_through is not None else True)
-        if self.hotkey is None:
+        self.set_click_through(not self.alt_down)
+        if self.msg is None:
             try:
-                self.hotkey = Hotkey(lambda: self.root.after(0, self.show_now))
-                if not self.hotkey.ok:
+                self.msg = MsgWindow(lambda: self.root.after(0, self.show_now), self.on_alt)
+                if not self.msg.hotkey_ok:
                     log("hotkey Ctrl+Alt+O is taken by another program")
+                if not self.msg.rawinput_ok:
+                    log("raw input registration failed: Alt is polled at 10 Hz instead")
+                    self.root.after(100, self.poll_alt_fallback)
             except Exception as e:
-                log(f"hotkey registration failed: {e}")
+                log(f"message window failed: {e}")
+                self.root.after(100, self.poll_alt_fallback)
 
     def style(self):
         user32.SetLayeredWindowAttributes(self.hwnd, 0x000000, int(255 * TEXT_ALPHA), LWA_COLORKEY | LWA_ALPHA)
@@ -479,14 +569,20 @@ class Overlay:
             set_style(self.hwnd, GWL_EXSTYLE, want)
         self.click_through = on
 
-    def poll_alt(self):
-        if self.auto_hidden or self.show_job is not None:   # off the screen: touch nothing
-            self.root.after(ALT_POLL_MS, self.poll_alt)
+    def on_alt(self, down):
+        """Alt down: clicks land on the overlay and dragging must be responsive (normal
+        priority). Alt up: click-through again and the lowest priority."""
+        self.alt_down = down
+        low_priority(not down)
+        self.set_click_through(not down)
+
+    def poll_alt_fallback(self):
+        if self.msg is not None and self.msg.rawinput_ok:
             return
         alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
-        if alt == self.click_through:            # Alt down -> not click-through; Alt up -> click-through
-            self.set_click_through(not alt)
-        self.root.after(ALT_POLL_MS, self.poll_alt)
+        if alt != self.alt_down:
+            self.on_alt(alt)
+        self.root.after(100, self.poll_alt_fallback)
 
     def update(self, values, series, metrics_text):
         for name, (text, colour) in values.items():
@@ -524,11 +620,13 @@ class Overlay:
         full = self.full_screen_in_front()
         if full and not self.auto_hidden:
             self.auto_hidden = True
+            self.metrics.paused = True
             if self.show_job is None:          # not manually hidden -> take it off the screen
                 self.root.withdraw()
             log("full-screen app in front: overlay hidden and idle")
         elif not full and self.auto_hidden:
             self.auto_hidden = False
+            self.metrics.paused = False
             log("full-screen app gone: overlay back")
             if self.show_job is None:
                 self.root.deiconify()
@@ -558,7 +656,7 @@ class Overlay:
         if self.show_job:
             self.root.after_cancel(self.show_job)
             self.show_job = None
-        if not self.root.winfo_viewable():
+        if not self.root.winfo_viewable() and not self.auto_hidden:
             self.root.deiconify()
             self.attach_window()
 
@@ -582,17 +680,91 @@ class Overlay:
         c.bind("<Double-ButtonPress-1>", lambda ev: self.quit())
 
     def quit(self):
-        if self.hotkey:
-            self.hotkey.close()
+        if self.msg:
+            self.msg.close()
         self.root.destroy()
 
 
 # ----------------------------------------------------------------- main
 
-def metrics_from(cp):
-    """The [metrics] section, or an empty one when it is absent (no metrics line)."""
-    return Metrics(cp["metrics"] if cp.has_section("metrics") else configparser.ConfigParser()["none"])
+def create_root():
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.withdraw()
+    root.attributes("-topmost", True)
+    root.attributes("-toolwindow", True)
+    root.attributes("-transparentcolor", KEY)
+    return root
 
+
+def place(root, ov, cp, with_metrics):
+    pos = load_pos(cp)
+    sw = root.winfo_screenwidth()
+    x, y = pos if pos else (sw - ov.width - MARGIN, MARGIN)
+    x = max(0, min(x, sw - ov.width))      # a remembered position must stay on the screen
+    h = ov.pad * 2 + ov.line_h * (3 if with_metrics else 2)
+    root.geometry(f"{ov.width}x{h}+{x}+{y}")
+
+
+def run_window(root, gpu, cpu, metrics, cp, hook=None):
+    """The live overlay. `hook(tick_duration, interval)` observes every tick (bench)."""
+    low_priority()
+    ov = Overlay(root, metrics)
+    ov.bind_mouse()
+    time.sleep(0.5)                       # the first CPU sample needs an interval
+    values, series, m = build_frame(gpu, cpu, metrics, first=True)
+    ov.update(values, series, m)
+    root.update_idletasks()
+    place(root, ov, cp, m is not None)
+    root.deiconify()
+    ov.attach_window()
+    metrics.start()
+    last = [time.perf_counter()]
+
+    def tick():
+        t0 = time.perf_counter()
+        try:
+            if not ov.auto_hide_check():
+                ov.update(*build_frame(gpu, cpu, metrics))
+        except Exception as e:
+            log(f"tick error: {e}")
+            ov.canvas.itemconfig(ov.items["metrics"], text=f"sensor error: {e}")
+        if hook:
+            hook(time.perf_counter() - t0, t0 - last[0])
+        last[0] = t0
+        root.after(INTERVAL_MS, tick)
+
+    root.after(INTERVAL_MS, tick)
+    root.mainloop()
+
+
+def main():
+    cp = load_ini()
+    metrics = metrics_from(cp)
+    gpu, cpu = Gpu(), Cpu()
+    root = create_root()
+    try:
+        run_window(root, gpu, cpu, metrics, cp)
+    except Exception:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+        raise
+
+
+def run():
+    for attempt in range(4):
+        try:
+            main()
+            return
+        except Exception as e:
+            log(f"fatal (attempt {attempt + 1}/4): {e!r}")
+            time.sleep(5)
+    sys.exit(1)
+
+
+# ----------------------------------------------------------------- tests
 
 def once():
     """One frame to stdout: values with colours and the metrics line (layout check)."""
@@ -603,10 +775,29 @@ def once():
     for name, (text, colour) in values.items():
         print(f"{name:6} {text!r:28} {colour}")
     print("metrics:", repr(m))
-    metrics.poll()
-    time.sleep(1.0)
-    values, series, m = build_frame(gpu, cpu, metrics)
-    print("metrics after 1 s:", repr(m))
+
+
+def bench(seconds):
+    """Run the real overlay for `seconds`, then report tick cadence and CPU cost."""
+    cp = load_ini()
+    metrics = metrics_from(cp)
+    gpu, cpu = Gpu(retries=1, pause=0), Cpu()
+    root = create_root()
+    ticks, gaps = [], []
+    c0, w0 = time.process_time(), time.perf_counter()
+
+    def hook(duration, interval):
+        ticks.append(duration * 1000)
+        gaps.append(interval * 1000)
+
+    root.after(int(seconds * 1000), root.quit)
+    run_window(root, gpu, cpu, metrics, cp, hook=hook)
+    cpu_s, wall = time.process_time() - c0, time.perf_counter() - w0
+    ticks, gaps = ticks[1:], gaps[2:]          # drop the warm-up tick and the first interval
+    med = lambda v: sorted(v)[len(v) // 2] if v else float("nan")
+    print(f"ticks {len(ticks)} | interval median {med(gaps):.0f} ms, max {max(gaps) if gaps else 0:.0f} ms | "
+          f"tick work median {med(ticks):.2f} ms, max {max(ticks) if ticks else 0:.2f} ms | "
+          f"process CPU {cpu_s / wall * 1000:.2f} ms/s over {wall:.0f} s")
 
 
 def selftest():
@@ -616,11 +807,36 @@ def selftest():
     print("Bahnschrift available:", "Bahnschrift" in fams)
     f = tkfont.Font(root=root, font=FONT)
     print("linespace:", f.metrics("linespace"), "width of '16376/16376 MiB 100%':", f.measure("16376/16376 MiB 100%"))
-    hk = Hotkey(lambda: None)
-    print("hotkey Ctrl+Alt+O registered:", hk.ok)
-    hk.close()
+    alt_events = []
+    mw = MsgWindow(lambda: None, lambda down: alt_events.append(down))
+    print("hotkey Ctrl+Alt+O registered:", mw.hotkey_ok, "| raw keyboard input registered:", mw.rawinput_ok)
+    # feed the wndproc a synthetic WM_INPUT for Alt down / up
+    kb = RAWINPUT()
+    kb.header.dwType, kb.header.dwSize = RIM_TYPEKEYBOARD, ctypes.sizeof(RAWINPUT)
+    kb.data.keyboard.VKey, kb.data.keyboard.Message = VK_MENU, WM_KEYDOWN
+    raw = ctypes.create_string_buffer(ctypes.sizeof(RAWINPUT))
+    ctypes.memmove(raw, ctypes.byref(kb), ctypes.sizeof(RAWINPUT))
+    real_get, user32.GetRawInputData = user32.GetRawInputData, None
+
+    def fake_get(h, cmd, buf, size, hdr):             # stand-in: copy the synthetic packet
+        ctypes.memmove(buf, raw, ctypes.sizeof(RAWINPUT))
+        return ctypes.sizeof(RAWINPUT)
+
+    user32.GetRawInputData = fake_get
+    mw._wndproc(mw.hwnd, WM_INPUT, 0, ctypes.addressof(raw))
+    kb.data.keyboard.Message = 0x101                 # WM_KEYUP
+    ctypes.memmove(raw, ctypes.byref(kb), ctypes.sizeof(RAWINPUT))
+    mw._wndproc(mw.hwnd, WM_INPUT, 0, ctypes.addressof(raw))
+    user32.GetRawInputData = real_get
+    print("Alt down/up from WM_INPUT:", alt_events, "(expected [True, False])")
+    mw.close()
     steps = [HIDE_STEPS[min(i, len(HIDE_STEPS) - 1)] for i in range(4)]
     print("hide steps:", steps, "(1 min, 30 min, 3 h, 3 h)")
+    low_priority()
+    low = k32.GetThreadPriority(k32.GetCurrentThread())
+    low_priority(False)
+    normal = k32.GetThreadPriority(k32.GetCurrentThread())
+    print("thread priority lowest/normal:", low, normal, f"(expected {THREAD_PRIORITY_LOWEST} {THREAD_PRIORITY_NORMAL})")
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.read_string(DEFAULT_INI)
     m = Metrics(cfg["metrics"])
@@ -643,6 +859,9 @@ def selftest():
         out[name] = float(eval(expr, scope))
     print("metrics text:", eval("f" + repr(m.template), {"__builtins__": {}, **SAFE_FUNCS}, out))
     print("expected: tps 125.0, tau 3.00, acc 67 %, req 1")
+    m.url = "http://127.0.0.1:9/metrics"            # nothing listens on port 9
+    t0 = time.perf_counter(); ok = m.poll()
+    print(f"poll against a closed port: ok={ok} in {time.perf_counter() - t0:.2f} s (the back-off thread pays this, not the UI)")
     # click-through toggle on a real window
     root.deiconify()
     root.update()
@@ -674,72 +893,13 @@ def selftest():
     root.destroy()
 
 
-def main():
-    cp = load_ini()
-    metrics = metrics_from(cp)
-    gpu, cpu = Gpu(), Cpu()
-    root = tk.Tk()
-    try:
-        run_window(root, gpu, cpu, metrics, cp)
-    except Exception:
-        try:
-            root.destroy()
-        except Exception:
-            pass
-        raise
-
-
-def run_window(root, gpu, cpu, metrics, cp):
-    root.overrideredirect(True)
-    root.withdraw()
-    root.attributes("-topmost", True)
-    root.attributes("-toolwindow", True)
-    root.attributes("-transparentcolor", KEY)
-    ov = Overlay(root, metrics)
-    ov.bind_mouse()
-    time.sleep(0.5)                       # the first CPU sample needs an interval
-    values, series, m = build_frame(gpu, cpu, metrics, first=True)
-    ov.update(values, series, m)
-    root.update_idletasks()
-    pos = load_pos(cp)
-    sw = root.winfo_screenwidth()
-    x, y = pos if pos else (sw - ov.width - MARGIN, MARGIN)
-    x = max(0, min(x, sw - ov.width))      # a remembered position must stay on the screen
-    h = ov.pad * 2 + ov.line_h * (3 if m else 2)
-    root.geometry(f"{ov.width}x{h}+{x}+{y}")
-    root.deiconify()
-    ov.attach_window()
-
-    def tick():
-        try:
-            if not ov.auto_hide_check():
-                ov.update(*build_frame(gpu, cpu, metrics))
-                metrics.poll()
-        except Exception as e:
-            log(f"tick error: {e}")
-            ov.canvas.itemconfig(ov.items["metrics"], text=f"sensor error: {e}")
-        root.after(INTERVAL_MS, tick)
-
-    ov.poll_alt()
-    root.after(INTERVAL_MS, tick)
-    root.mainloop()
-
-
-def run():
-    for attempt in range(4):
-        try:
-            main()
-            return
-        except Exception as e:
-            log(f"fatal (attempt {attempt + 1}/4): {e!r}")
-            time.sleep(5)
-    sys.exit(1)
-
-
 if __name__ == "__main__":
-    if "--once" in sys.argv:
+    argv = sys.argv[1:]
+    if "--once" in argv:
         once()
-    elif "--selftest" in sys.argv:
+    elif "--bench" in argv:
+        bench(float(argv[argv.index("--bench") + 1]) if len(argv) > argv.index("--bench") + 1 else 20.0)
+    elif "--selftest" in argv:
         selftest()
     else:
         run()

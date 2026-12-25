@@ -13,13 +13,15 @@ sparklines. It never blocks clicks and hides itself over full-screen games.
 | Resource | Cost |
 |---|---|
 | VRAM | +0 MiB (below the 1 MiB resolution of `nvidia-smi`) |
-| CPU | 9 ms per second (~0.9 % of one core), 1 redraw per second |
-| RAM | ~45 MiB (Python + Tk) |
+| CPU | 0.8 ms per second live (`--bench`: 2.3 ms/s with the lane's endpoint down), 1 redraw per second, UI thread at the lowest priority |
+| RAM | ~52 MiB (Python + Tk) |
 | Window | 484x44 px, 484x60 px with the metrics line |
 | DWM | 0 ms CPU per second measured for the redraws on the desktop |
 
 Sensors are read in-process: NVIDIA NVML (the `nvidia-smi` backend), `GetSystemTimes`,
-`GlobalMemoryStatusEx`. No helper processes, no CUDA context, no hooks, no kernel driver.
+`GlobalMemoryStatusEx`. Alt is tracked through raw input messages, not by polling. The metrics
+endpoint is scraped by a background thread that backs off (1-2-5-10 s) while it is down, so the
+UI thread never waits. No helper processes, no CUDA context, no hooks, no kernel driver.
 
 ## Requirements
 
@@ -45,7 +47,7 @@ To run it by hand without installing: `python miniosd.pyw` (a console window com
 ## Use
 
 The window is click-through at all times, so it never blocks what lies under it. Hold **Alt**
-and the clicks land on the overlay:
+and the clicks land on the overlay (tracked through raw input, no polling):
 
 | Action | Keys |
 |---|---|
@@ -94,7 +96,9 @@ tau = 1.0 + d_acc / d_rounds if d_rounds > 0 else -1.0
 text = decode {tps:5.1f} t/s  tau {tau if tau >= 0 else float('nan'):4.2f}  acc {...}%  req {busy:.0f}
 ```
 
-One GET per second to the URL; the line disappears when the endpoint does not answer.
+One GET per second to the URL while it answers; when it does not, the background thread retries
+after 1, 2, 5 and then 10 s (Windows takes about a second to refuse a connection to a closed
+local port - that wait used to block the UI and halve the update rate).
 
 ## Not included, on purpose
 
@@ -108,8 +112,9 @@ One GET per second to the URL; the line disappears when the endpoint does not an
 ## Development
 
 ```
-python miniosd.pyw --selftest   # font, hotkey, click-through toggle, hide escalation, metrics parsing
-python miniosd.pyw --once       # one frame with colours to stdout, no window
+python miniosd.pyw --selftest       # font, hotkey, raw input, priority, click-through toggle, hide escalation, metrics parsing
+python miniosd.pyw --once           # one frame with colours to stdout, no window
+python miniosd.pyw --bench 20      # run the real overlay for 20 s: tick cadence, tick work, CPU ms/s
 ```
 
 Events (hidden, full-screen app detected, fatal errors) go to `%APPDATA%\MiniOSD\miniosd.log`.
