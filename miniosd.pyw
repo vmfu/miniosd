@@ -9,7 +9,7 @@ GlobalMemoryStatusEx; the metrics line is scraped by a low-priority background t
 HTTP GET per second, backing off when the endpoint is down). No helper processes, no CUDA
 context, no hooks, no kernel driver; one redraw per second - the only GPU cost is DWM
 compositing one small window when its content changes. The UI thread runs at the lowest
-priority (normal while Alt is held), so a game or a busy lane always wins the core.
+priority, so a game or a busy lane always wins the core.
 
 Colour scale per value, blue (idle / empty / cold) -> red (busy / full / hot), continuous:
   GPU load 0 -> 100 %      VRAM fill 0 -> 100 %      GPU clock 210 -> 2850 MHz (a clock stuck
@@ -17,11 +17,11 @@ Colour scale per value, blue (idle / empty / cold) -> red (busy / full / hot), c
   CPU load 0 -> 100 %      RAM fill 0 -> 100 %
 Not shown: CPU temperature (needs a kernel driver) and game FPS (needs ETW or a hook).
 
-Mouse: the window is click-through at all times, so it never blocks what lies under it;
-hold Alt and the clicks land on the overlay (Alt is tracked through raw input, no polling) -
-Alt+drag moves it (position remembered), Alt+right-click hides it (1st time 1 min, 2nd
-30 min, 3rd and later 3 h; the counter resets once it has reappeared on its own),
-Alt+double-click quits. Ctrl+Alt+O brings it back at once.
+Control: a tray icon. Left click shows / hides the overlay, right click opens the menu
+(Show, Hide 1 min / 30 min / 3 h, Move, Reset position, Quit). The overlay window itself is
+click-through at all times - it never blocks what lies under it - except during "Move",
+when it takes the mouse for ten seconds so it can be dragged (position remembered).
+Ctrl+Alt+O shows it again at once.
 Full-screen games: while a full-screen (non-maximized) window is in front the overlay hides
 itself and idles, because a layered window over a borderless game makes DWM compose every
 frame; it returns on its own when the game is left.
@@ -29,10 +29,10 @@ frame; it returns on its own when the game is left.
 Config: %APPDATA%\\MiniOSD\\miniosd.ini (window position, [metrics] url / fields / template).
 Launch without a console: pythonw.exe <this file>; install.py registers it as a logon task.
   --once            one frame to stdout with colours (layout check, no window)
-  --selftest        font, hotkey, raw input, priority, click-through toggle, hide steps, metrics
+  --selftest        font, icon, tray window, hotkey, priority, click-through toggle, metrics
   --bench SECONDS   run the real overlay for SECONDS and print tick cadence and CPU cost
 """
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 import colorsys
 import configparser
@@ -40,6 +40,7 @@ import ctypes
 import ctypes.wintypes as wt
 import os
 import re
+import struct
 import sys
 import threading
 import time
@@ -51,26 +52,35 @@ import tkinter.font as tkfont
 
 INTERVAL_MS = 1000
 MARGIN = 8
+MOVE_MS = 10000                      # the Move command takes the mouse for ten seconds
 FONT = ("Bahnschrift", 10, "normal")
 KEY = "#000000"                      # transparent colour key = no background at all
 TEXT_ALPHA = 0.80                    # glyphs are 80 % opaque
 NEUTRAL = "#B0B0B0"
 INI = os.path.join(os.environ.get("APPDATA", "."), "MiniOSD", "miniosd.ini")
+ICON = os.path.join(os.path.dirname(INI), "miniosd.ico")
 LOG = os.path.join(os.path.dirname(INI), "miniosd.log")
-HIDE_STEPS = (60, 1800, 10800)       # Alt+right-click: 1 min, 30 min, 3 h
 SPARK_PTS = 60
 LWA_COLORKEY, LWA_ALPHA = 0x1, 0x2
 WS_EX_TRANSPARENT, GWL_EXSTYLE = 0x20, -20
-HWND_MESSAGE = -3
-WM_CLOSE, WM_HOTKEY, WM_INPUT = 0x0010, 0x0312, 0x00FF
-WM_KEYDOWN, WM_SYSKEYDOWN = 0x100, 0x104
-RID_INPUT = 0x10000003
-RIM_TYPEKEYBOARD = 1
-RIDEV_INPUTSINK = 0x00000100
-MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
-VK_MENU, VK_O = 0x12, 0x4F
+WM_CLOSE, WM_HOTKEY, WM_NULL = 0x0010, 0x0312, 0x0000
+WM_TRAY = 0x8001                     # WM_APP + 1: tray icon callback
+WM_LBUTTONUP, WM_RBUTTONUP = 0x202, 0x205
+MOD_CONTROL, MOD_ALT, MOD_NOREPEAT = 0x2, 0x1, 0x4000
+VK_O = 0x4F
 HOTKEY_ID = 1
-THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL = -2, 0
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0x0, 0x1, 0x2
+NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
+MF_SEPARATOR = 0x800
+TPM_RIGHTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD = 0x2, 0x80, 0x100
+IMAGE_ICON, LR_LOADFROMFILE, LR_DEFAULTSIZE = 1, 0x10, 0x40
+THREAD_PRIORITY_LOWEST = -2
+# tray menu commands
+CMD_SHOW, CMD_HIDE_1M, CMD_HIDE_30M, CMD_HIDE_3H, CMD_MOVE, CMD_RESET, CMD_QUIT = 1, 2, 3, 4, 5, 6, 7
+MENU = ((CMD_SHOW, "Show"), (CMD_HIDE_1M, "Hide 1 min"), (CMD_HIDE_30M, "Hide 30 min"),
+        (CMD_HIDE_3H, "Hide 3 h"), (0, None), (CMD_MOVE, "Move (drag within 10 s)"),
+        (CMD_RESET, "Reset position"), (0, None), (CMD_QUIT, "Quit"))
+TOOLTIP = "MiniOSD - left click: show / hide, right click: menu"
 
 DEFAULT_INI = """[metrics]
 # Scraped by a background thread: one GET per second while the endpoint answers,
@@ -100,7 +110,7 @@ except Exception:
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
-shell32 = ctypes.WinDLL("shell32")
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 dwmapi = ctypes.WinDLL("dwmapi")
 shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
 shell32.SHQueryUserNotificationState.restype = ctypes.c_long
@@ -126,8 +136,8 @@ k32.GetThreadPriority.restype = ctypes.c_int
 
 
 def low_priority(low=True):
-    """This thread yields to everything: the lowest priority, normal again when `low` is False."""
-    k32.SetThreadPriority(k32.GetCurrentThread(), THREAD_PRIORITY_LOWEST if low else THREAD_PRIORITY_NORMAL)
+    """This thread yields to everything."""
+    k32.SetThreadPriority(k32.GetCurrentThread(), THREAD_PRIORITY_LOWEST if low else 0)
 
 
 def log(msg):
@@ -339,9 +349,12 @@ def load_pos(cp):
         return None
 
 
-def save_pos(x, y):
+def save_pos(x, y, forget=False):
     cp = load_ini()
-    cp["window"] = {"x": str(x), "y": str(y)}
+    if forget:
+        cp.remove_section("window")
+    else:
+        cp["window"] = {"x": str(x), "y": str(y)}
     with open(INI, "w", encoding="utf-8") as f:
         cp.write(f)
 
@@ -366,52 +379,95 @@ def build_frame(gpu, cpu, metrics, first=False):
     return values, series, metrics.text
 
 
-# ----------------------------------------------------------------- message window: hotkey + raw input
+# ----------------------------------------------------------------- tray icon: image, window, menu
+
+def write_icon(path=ICON, sizes=(16, 32)):
+    """Three bars in the overlay's colours (azure, green, red) on a transparent ground,
+    written as a .ico (BGRA DIBs, bottom-up rows, zero AND mask)."""
+    def dib(size):
+        bw = max(2, size // 5)                      # bar width
+        gap = (size - 3 * bw) // 4
+        heights = (size * 2) // 5, (size * 3) // 4, size - 3
+        colours = ((255, 127, 0), (0, 255, 63), (0, 0, 255))   # BGRA order of azure, green, red
+        bottom = size - 3
+        rows = []
+        for y in range(size - 1, -1, -1):           # bottom-up
+            row = bytearray()
+            for x in range(size):
+                b = g = r = a = 0
+                for i, (h, col) in enumerate(zip(heights, colours)):
+                    x0 = gap + i * (bw + gap)
+                    if x0 <= x < x0 + bw and bottom - h <= y <= bottom:
+                        b, g, r, a = col[0], col[1], col[2], 255
+                row += bytes((b, g, r, a))
+            rows.append(bytes(row))
+        mask_row = ((size + 31) // 32) * 4
+        header = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, size * size * 4, 0, 0, 0, 0)
+        return header + b"".join(rows) + b"\0" * (mask_row * size)
+
+    images = [dib(s) for s in sizes]
+    offset = 6 + 16 * len(sizes)
+    out = struct.pack("<HHH", 0, 1, len(sizes))
+    for i, (s, data) in enumerate(zip(sizes, images)):
+        out += struct.pack("<BBBBHHII", s, s, 0, 0, 1, 32, len(data), offset)
+        offset += len(data)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(out + b"".join(images))
+    return path
+
+
+def load_icon():
+    """The tray icon: our generated .ico, else the system's generic application icon."""
+    try:
+        if not os.path.exists(ICON):
+            write_icon()
+        user32.LoadImageW.restype = wt.HICON
+        user32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT]
+        h = user32.LoadImageW(None, ICON, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+        if h:
+            return h
+    except Exception as e:
+        log(f"icon load failed: {e!r}")
+    user32.LoadIconW.restype = wt.HICON
+    user32.LoadIconW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+    return user32.LoadIconW(None, ctypes.c_void_p(32512))       # IDI_APPLICATION
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [("cbSize", wt.UINT), ("hWnd", wt.HWND), ("uID", wt.UINT), ("uFlags", wt.UINT),
+                ("uCallbackMessage", wt.UINT), ("hIcon", wt.HICON), ("szTip", wt.WCHAR * 128),
+                ("dwState", wt.DWORD), ("dwStateMask", wt.DWORD), ("szInfo", wt.WCHAR * 256),
+                ("uTimeoutOrVersion", wt.UINT), ("szInfoTitle", wt.WCHAR * 64), ("dwInfoFlags", wt.DWORD),
+                ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", wt.HICON)]
+
 
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
 
 
-class RAWINPUTDEVICE(ctypes.Structure):
-    _fields_ = [("usUsagePage", wt.USHORT), ("usUsage", wt.USHORT), ("dwFlags", wt.DWORD), ("hwndTarget", wt.HWND)]
+class TrayWindow(threading.Thread):
+    """A hidden top-level window on its own thread: hosts the tray icon (Shell_NotifyIcon)
+    and the Ctrl+Alt+O hotkey, shows the tray menu, and hands every command to the UI
+    thread through `root.after` - no Python ever runs inside the Tk thread's message
+    dispatch (that kills the interpreter: Tk dispatches with the GIL released and the
+    thread state detached, a ctypes callback there tears the state down)."""
 
-
-class RAWINPUTHEADER(ctypes.Structure):
-    _fields_ = [("dwType", wt.DWORD), ("dwSize", wt.DWORD), ("hDevice", wt.HANDLE), ("wParam", wt.WPARAM)]
-
-
-class RAWKEYBOARD(ctypes.Structure):
-    _fields_ = [("MakeCode", wt.USHORT), ("Flags", wt.USHORT), ("Reserved", wt.USHORT),
-                ("VKey", wt.USHORT), ("Message", wt.UINT), ("ExtraInformation", wt.ULONG)]
-
-
-class RAWINPUT(ctypes.Structure):
-    class _Data(ctypes.Union):
-        _fields_ = [("keyboard", RAWKEYBOARD), ("mouse", ctypes.c_ubyte * 64)]
-    _fields_ = [("header", RAWINPUTHEADER), ("data", _Data)]
-
-
-class MsgWindow(threading.Thread):
-    """A message-only window with its own wndproc, on its own thread: Ctrl+Alt+O
-    (RegisterHotKey) and Alt presses (raw keyboard input, RIDEV_INPUTSINK) arrive as
-    messages and are handed to the UI thread through `root.after` - no polling, and no
-    Python code runs inside the Tk thread's message dispatch (that combination kills the
-    interpreter: Tk's loop dispatches with the GIL released and the thread state detached,
-    and a ctypes callback there tears the state down - "PyEval_RestoreThread" fatal error)."""
-
-    def __init__(self, on_hotkey, on_alt):
-        super().__init__(name="miniosd-msg", daemon=True)
-        self.on_hotkey, self.on_alt = on_hotkey, on_alt
+    def __init__(self, on_command):
+        super().__init__(name="miniosd-tray", daemon=True)
+        self.on_command = on_command            # called in this thread with a CMD_* code
         self.hwnd = None
+        self.icon = None
         self.hotkey_ok = False
-        self.rawinput_ok = False
+        self.tray_ok = False
         self.ready = threading.Event()
-        self._proc = WNDPROC(self._wndproc)        # keep the trampoline alive
+        self._proc = WNDPROC(self._wndproc)     # keep the trampoline alive
+        self._nid = NOTIFYICONDATAW()
 
     def run(self):
         try:
             self._create()
         except Exception as e:
-            log(f"message window creation failed: {e!r}")
+            log(f"tray window creation failed: {e!r}")
         finally:
             self.ready.set()
         if not self.hwnd:
@@ -438,44 +494,74 @@ class MsgWindow(threading.Thread):
         user32.DefWindowProcW.restype = ctypes.c_ssize_t
         user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
         user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
-        user32.GetRawInputData.argtypes = [wt.HANDLE, wt.UINT, ctypes.c_void_p, ctypes.POINTER(wt.UINT), wt.UINT]
-        user32.GetRawInputData.restype = wt.UINT
-        user32.RegisterRawInputDevices.argtypes = [ctypes.POINTER(RAWINPUTDEVICE), wt.UINT, wt.UINT]
-        wc = WNDCLASS(lpfnWndProc=self._proc, lpszClassName="MiniOSDMsg", hInstance=k32.GetModuleHandleW(None))
+        user32.CreatePopupMenu.restype = wt.HMENU
+        user32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+        user32.TrackPopupMenu.argtypes = [wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HWND, ctypes.c_void_p]
+        user32.TrackPopupMenu.restype = wt.BOOL
+        user32.DestroyMenu.argtypes = [wt.HMENU]
+        shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+        shell32.Shell_NotifyIconW.restype = wt.BOOL
+        wc = WNDCLASS(lpfnWndProc=self._proc, lpszClassName="MiniOSDTray", hInstance=k32.GetModuleHandleW(None))
         user32.RegisterClassW(ctypes.byref(wc))
-        self.hwnd = user32.CreateWindowExW(0, "MiniOSDMsg", "MiniOSDMsg", 0, 0, 0, 0, 0,
-                                           ctypes.c_void_p(HWND_MESSAGE), None, wc.hInstance, None)
+        self.hwnd = user32.CreateWindowExW(0, "MiniOSDTray", "MiniOSDTray", 0, 0, 0, 0, 0,
+                                           None, None, wc.hInstance, None)
         self.hotkey_ok = bool(user32.RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_O))
-        rid = RAWINPUTDEVICE(1, 6, RIDEV_INPUTSINK, self.hwnd)        # generic desktop / keyboard
-        self.rawinput_ok = bool(user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)))
+        self.icon = load_icon()
+        self._nid = NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self.hwnd, uID=1,
+                                    uFlags=NIF_MESSAGE | NIF_ICON | NIF_TIP, uCallbackMessage=WM_TRAY,
+                                    hIcon=self.icon, szTip=TOOLTIP)
+        self.tray_ok = bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)))
+
+    def _menu(self):
+        """Popup menu at the cursor; returns the chosen command id (TPM_RETURNCMD)."""
+        hmenu = user32.CreatePopupMenu()
+        for cmd_id, label in MENU:
+            if cmd_id == 0:
+                user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            else:
+                user32.AppendMenuW(hmenu, 0, cmd_id, label)
+        pt = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        user32.SetForegroundWindow(self.hwnd)          # lets the menu close on an outside click
+        choice = user32.TrackPopupMenu(hmenu, TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+                                       pt.x, pt.y, 0, self.hwnd, None)
+        user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
+        user32.DestroyMenu(hmenu)
+        return choice
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_CLOSE:
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
             user32.DestroyWindow(hwnd)
             user32.PostQuitMessage(0)
             return 0
         if msg == WM_HOTKEY and wparam == HOTKEY_ID:
             try:
-                self.on_hotkey()
+                self.on_command(CMD_SHOW)
             except Exception:
                 pass
             return 0
-        if msg == WM_INPUT:
-            size = wt.UINT(ctypes.sizeof(RAWINPUT))
-            data = RAWINPUT()
-            if user32.GetRawInputData(ctypes.c_void_p(lparam), RID_INPUT, ctypes.byref(data), ctypes.byref(size),
-                                      ctypes.sizeof(RAWINPUTHEADER)) == ctypes.sizeof(RAWINPUT) \
-                    and data.header.dwType == RIM_TYPEKEYBOARD and data.data.keyboard.VKey == VK_MENU:
-                try:
-                    self.on_alt(data.data.keyboard.Message in (WM_KEYDOWN, WM_SYSKEYDOWN))
-                except Exception:
-                    pass
+        if msg == WM_TRAY:
+            try:
+                if lparam == WM_RBUTTONUP:
+                    choice = self._menu()
+                    if choice:
+                        self.on_command(choice)
+                elif lparam == WM_LBUTTONUP:
+                    self.on_command(CMD_TOGGLE)
+            except Exception as e:
+                log(f"tray action failed: {e!r}")
+            return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def stop(self):
         if self.hwnd and self.is_alive():
             user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
             self.join(timeout=2)
+
+
+CMD_TOGGLE = 8          # tray left click: visible -> hide 1 min, hidden -> show
+
 
 # ----------------------------------------------------------------- overlay window
 
@@ -528,13 +614,13 @@ class Overlay:
         self.items["metrics"] = self.canvas.create_text(self.pad, y3 + self.line_h / 2, anchor="w",
                                                         text="", fill=NEUTRAL, font=FONT)
         self.wm = self.pad + self.font.measure("decode 000.0 t/s  tau 0.00  acc 100%  req 0") + self.pad
-        self.hide_count = 0
         self.show_job = None
+        self.move_job = None
         self.auto_hidden = False
-        self.alt_down = False
+        self.moving = False
         self.click_through = None
         self.hwnd = None
-        self.msg = None
+        self.tray = None
         self.width = max(self.w1, self.w2, self.wm) + self.pad
 
     def _row(self, y_top, cells):
@@ -564,26 +650,42 @@ class Overlay:
         return w
 
     def attach_window(self):
-        """After the root is on screen: take the real HWND, apply key colour + alpha, the
-        click-through state and register the message window; call again after every
-        withdraw/deiconify."""
+        """After the root is on screen: take the real HWND, apply key colour + alpha and
+        the click-through state; call again after every withdraw/deiconify."""
         self.hwnd = user32.GetParent(self.root.winfo_id())
         self.style()
-        self.set_click_through(not self.alt_down)
-        if self.msg is None:
+        self.set_click_through(not self.moving)
+        if self.tray is None:
             try:
-                self.msg = MsgWindow(lambda: self.root.after(0, self.show_now),
-                                     lambda down: self.root.after(0, self.on_alt, down))
-                self.msg.start()
-                self.msg.ready.wait(timeout=5)
-                if not self.msg.hotkey_ok:
+                self.tray = TrayWindow(self._from_tray)
+                self.tray.start()
+                self.tray.ready.wait(timeout=5)
+                if not self.tray.tray_ok:
+                    log("tray icon could not be created")
+                if not self.tray.hotkey_ok:
                     log("hotkey Ctrl+Alt+O is taken by another program")
-                if not self.msg.rawinput_ok:
-                    log("raw input registration failed: Alt is polled at 10 Hz instead")
-                    self.root.after(100, self.poll_alt_fallback)
             except Exception as e:
-                log(f"message window failed: {e}")
-                self.root.after(100, self.poll_alt_fallback)
+                log(f"tray window failed: {e!r}")
+
+    def _from_tray(self, cmd):
+        """Runs on the tray thread: hand the command to the UI thread."""
+        self.root.after(0, self.command, cmd)
+
+    def command(self, cmd):
+        """Runs on the UI thread."""
+        if cmd == CMD_SHOW:
+            self.show_now()
+        elif cmd in (CMD_HIDE_1M, CMD_HIDE_30M, CMD_HIDE_3H):
+            self.hide_for({CMD_HIDE_1M: 60, CMD_HIDE_30M: 1800, CMD_HIDE_3H: 10800}[cmd])
+        elif cmd == CMD_TOGGLE:
+            self.show_now() if not self.root.winfo_viewable() or self.show_job else self.hide_for(60)
+        elif cmd == CMD_MOVE:
+            self.move_mode(True)
+        elif cmd == CMD_RESET:
+            save_pos(0, 0, forget=True)
+            place(self.root, self, load_ini(), self.metrics.text is not None)
+        elif cmd == CMD_QUIT:
+            self.quit()
 
     def style(self):
         user32.SetLayeredWindowAttributes(self.hwnd, 0x000000, int(255 * TEXT_ALPHA), LWA_COLORKEY | LWA_ALPHA)
@@ -597,24 +699,16 @@ class Overlay:
             set_style(self.hwnd, GWL_EXSTYLE, want)
         self.click_through = on
 
-    def on_alt(self, down):
-        """Alt down: clicks land on the overlay and dragging must be responsive (normal
-        priority). Alt up: click-through again and the lowest priority."""
-        self.alt_down = down
-        low_priority(not down)
-        self.set_click_through(not down)
-
-    def poll_alt_fallback(self):
-        if self.msg is not None and self.msg.rawinput_ok:
-            return
-        alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
-        if alt != self.alt_down:
-            self.on_alt(alt)
-        self.root.after(100, self.poll_alt_fallback)
-
-    def stop(self):
-        if self.msg:
-            self.msg.stop()
+    def move_mode(self, on):
+        """Move: the overlay takes the mouse for ten seconds so it can be dragged."""
+        self.moving = on
+        self.set_click_through(not on)
+        if self.move_job:
+            self.root.after_cancel(self.move_job)
+            self.move_job = None
+        log("move mode on (10 s)" if on else "move mode off")
+        if on:
+            self.move_job = self.root.after(MOVE_MS, self.move_mode, False)
 
     def update(self, values, series, metrics_text):
         for name, (text, colour) in values.items():
@@ -671,18 +765,18 @@ class Overlay:
             x, y = self.root.winfo_x(), self.root.winfo_y()
             self.root.geometry(f"{self.width}x{h}+{x}+{y}")
 
-    def hide_next(self):
-        secs = HIDE_STEPS[min(self.hide_count, len(HIDE_STEPS) - 1)]
-        self.hide_count += 1
+    def hide_for(self, secs):
         if self.show_job:
             self.root.after_cancel(self.show_job)
         self.root.withdraw()
-        log(f"hidden for {secs} s (step {self.hide_count})")
+        log(f"hidden for {secs} s")
         self.show_job = self.root.after(secs * 1000, self.show_after_timeout)
 
     def show_after_timeout(self):
-        self.hide_count = 0
-        self.show_now()
+        self.show_job = None
+        if not self.auto_hidden:
+            self.root.deiconify()
+            self.attach_window()
 
     def show_now(self):
         if self.show_job:
@@ -708,8 +802,10 @@ class Overlay:
         c.bind("<ButtonPress-1>", press)
         c.bind("<B1-Motion>", move)
         c.bind("<ButtonRelease-1>", release)
-        c.bind("<ButtonPress-3>", lambda ev: self.hide_next())
-        c.bind("<Double-ButtonPress-1>", lambda ev: self.quit())
+
+    def stop(self):
+        if self.tray:
+            self.tray.stop()
 
     def quit(self):
         self.stop()
@@ -839,38 +935,24 @@ def selftest():
     print("Bahnschrift available:", "Bahnschrift" in fams)
     f = tkfont.Font(root=root, font=FONT)
     print("linespace:", f.metrics("linespace"), "width of '16376/16376 MiB 100%':", f.measure("16376/16376 MiB 100%"))
-    alt_events = []
-    mw = MsgWindow(lambda: None, lambda down: alt_events.append(down))
-    mw.start()
-    mw.ready.wait(timeout=5)
-    print("hotkey Ctrl+Alt+O registered:", mw.hotkey_ok, "| raw keyboard input registered:", mw.rawinput_ok)
-    # feed the wndproc a synthetic WM_INPUT for Alt down / up
-    kb = RAWINPUT()
-    kb.header.dwType, kb.header.dwSize = RIM_TYPEKEYBOARD, ctypes.sizeof(RAWINPUT)
-    kb.data.keyboard.VKey, kb.data.keyboard.Message = VK_MENU, WM_KEYDOWN
-    raw = ctypes.create_string_buffer(ctypes.sizeof(RAWINPUT))
-    ctypes.memmove(raw, ctypes.byref(kb), ctypes.sizeof(RAWINPUT))
-    real_get, user32.GetRawInputData = user32.GetRawInputData, None
-
-    def fake_get(h, cmd, buf, size, hdr):             # stand-in: copy the synthetic packet
-        ctypes.memmove(buf, raw, ctypes.sizeof(RAWINPUT))
-        return ctypes.sizeof(RAWINPUT)
-
-    user32.GetRawInputData = fake_get
-    mw._wndproc(mw.hwnd, WM_INPUT, 0, ctypes.addressof(raw))
-    kb.data.keyboard.Message = 0x101                 # WM_KEYUP
-    ctypes.memmove(raw, ctypes.byref(kb), ctypes.sizeof(RAWINPUT))
-    mw._wndproc(mw.hwnd, WM_INPUT, 0, ctypes.addressof(raw))
-    user32.GetRawInputData = real_get
-    print("Alt down/up from WM_INPUT:", alt_events, "(expected [True, False])")
-    mw.stop()
-    steps = [HIDE_STEPS[min(i, len(HIDE_STEPS) - 1)] for i in range(4)]
-    print("hide steps:", steps, "(1 min, 30 min, 3 h, 3 h)")
+    path = write_icon(os.path.join(os.environ.get("TEMP", "."), "miniosd-test.ico"))
+    size = os.path.getsize(path)
+    hicon = load_icon()
+    print("icon written:", size, "bytes (6 + 16*2 + images), loaded:", bool(hicon))
+    cmds = []
+    tw = TrayWindow(cmds.append)
+    tw.start()
+    tw.ready.wait(timeout=5)
+    print("tray window:", bool(tw.hwnd), "| tray icon added:", tw.tray_ok, "| hotkey Ctrl+Alt+O registered:", tw.hotkey_ok)
+    user32.PostMessageW(tw.hwnd, WM_HOTKEY, HOTKEY_ID, 0)
+    user32.PostMessageW(tw.hwnd, WM_TRAY, 1, WM_LBUTTONUP)
+    time.sleep(0.5)
+    print("hotkey -> show, left click -> toggle:", cmds, f"(expected [{CMD_SHOW}, {CMD_TOGGLE}])")
+    tw.stop()
+    print("menu commands:", [c for c, _ in MENU if c], f"(expected {CMD_SHOW}..{CMD_QUIT})")
     low_priority()
     low = k32.GetThreadPriority(k32.GetCurrentThread())
-    low_priority(False)
-    normal = k32.GetThreadPriority(k32.GetCurrentThread())
-    print("thread priority lowest/normal:", low, normal, f"(expected {THREAD_PRIORITY_LOWEST} {THREAD_PRIORITY_NORMAL})")
+    print("thread priority lowest:", low, f"(expected {THREAD_PRIORITY_LOWEST})")
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.read_string(DEFAULT_INI)
     m = Metrics(cfg["metrics"])
@@ -893,9 +975,6 @@ def selftest():
         out[name] = float(eval(expr, scope))
     print("metrics text:", eval("f" + repr(m.template), {"__builtins__": {}, **SAFE_FUNCS}, out))
     print("expected: tps 125.0, tau 3.00, acc 67 %, req 1")
-    m.url = "http://127.0.0.1:9/metrics"            # nothing listens on port 9
-    t0 = time.perf_counter(); ok = m.poll()
-    print(f"poll against a closed port: ok={ok} in {time.perf_counter() - t0:.2f} s (the back-off thread pays this, not the UI)")
     # click-through toggle on a real window
     root.deiconify()
     root.update()
@@ -921,9 +1000,11 @@ def selftest():
     x, y, w, h = (user32.GetSystemMetrics(i) for i in (76, 77, 78, 79))
     root.geometry(f"{w}x{h}+{x}+{y}")
     root.update()
-    r = wt.RECT(); user32.GetWindowRect(hwnd, ctypes.byref(r))
+    r = wt.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
     full = Overlay.full_screen_in_front(hwnd)
-    print("full-screen detection zoomed/small/full:", zoomed, small, full, f"(rect {r.left},{r.top},{r.right},{r.bottom} vs screen {x},{y},{w}x{h})")
+    print("full-screen detection zoomed/small/full:", zoomed, small, full,
+          f"(rect {r.left},{r.top},{r.right},{r.bottom} vs screen {x},{y},{w}x{h})")
     root.destroy()
 
 

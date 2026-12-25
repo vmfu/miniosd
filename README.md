@@ -19,9 +19,10 @@ sparklines. It never blocks clicks and hides itself over full-screen games.
 | DWM | 0 ms CPU per second measured for the redraws on the desktop |
 
 Sensors are read in-process: NVIDIA NVML (the `nvidia-smi` backend), `GetSystemTimes`,
-`GlobalMemoryStatusEx`. Alt is tracked through raw input messages, not by polling. The metrics
-endpoint is scraped by a background thread that backs off (1-2-5-10 s) while it is down, so the
-UI thread never waits. No helper processes, no CUDA context, no hooks, no kernel driver.
+`GlobalMemoryStatusEx`. The tray icon and the hotkey live on a message window of their own
+thread. The metrics endpoint is scraped by a background thread that backs off (1-2-5-10 s)
+while it is down, so the UI thread never waits. No helper processes, no CUDA context, no
+hooks, no kernel driver.
 
 ## Requirements
 
@@ -47,15 +48,19 @@ To run it by hand without installing: `python miniosd.pyw` (a console window com
 
 ## Use
 
-The window is click-through at all times, so it never blocks what lies under it. Hold **Alt**
-and the clicks land on the overlay (tracked through raw input, no polling):
+A **tray icon** controls the overlay. Left click shows / hides it (hidden for 1 min), right
+ click opens the menu:
 
-| Action | Keys |
+| Menu | What it does |
 |---|---|
-| Move (position remembered) | Alt + left drag |
-| Hide: 1st time 1 min, 2nd 30 min, 3rd and later 3 h (the counter resets once it has reappeared by itself) | Alt + right click |
-| Show again at once | Ctrl + Alt + O |
-| Quit | Alt + double click |
+| Show | cancels any hide |
+| Hide 1 min / 30 min / 3 h | takes the overlay off the screen for that long |
+| Move | the overlay takes the mouse for ten seconds so it can be dragged; the position is remembered |
+| Reset position | back to the top-right corner |
+| Quit | ends the process (the logon task starts it again next time) |
+
+Ctrl+Alt+O shows the overlay again at once. The overlay window itself is click-through at all
+times except during Move, so it never blocks what lies under it.
 
 Full-screen games: while a full-screen (non-maximized) window is in front the overlay hides
 itself and idles completely (no NVML, no HTTP, no redraw). A layered window over a borderless
@@ -113,7 +118,7 @@ local port - that wait used to block the UI and halve the update rate).
 ## Development
 
 ```
-python miniosd.pyw --selftest       # font, hotkey, raw input, priority, click-through toggle, hide escalation, metrics parsing
+python miniosd.pyw --selftest       # font, icon, tray window, hotkey, priority, click-through toggle, metrics parsing
 python miniosd.pyw --once           # one frame with colours to stdout, no window
 python miniosd.pyw --bench 20      # run the real overlay for 20 s: tick cadence, tick work, CPU ms/s
 ```
