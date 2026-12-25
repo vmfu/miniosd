@@ -27,12 +27,12 @@ itself and idles, because a layered window over a borderless game makes DWM comp
 frame; it returns on its own when the game is left.
 
 Config: %APPDATA%\\MiniOSD\\miniosd.ini (window position, [metrics] url / fields / template).
-Launch hidden through Task Scheduler: conhost.exe --headless python3.exe <this file>.
+Launch without a console: pythonw.exe <this file>; install.py registers it as a logon task.
   --once            one frame to stdout with colours (layout check, no window)
   --selftest        font, hotkey, raw input, priority, click-through toggle, hide steps, metrics
   --bench SECONDS   run the real overlay for SECONDS and print tick cadence and CPU cost
 """
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 import colorsys
 import configparser
@@ -62,7 +62,7 @@ SPARK_PTS = 60
 LWA_COLORKEY, LWA_ALPHA = 0x1, 0x2
 WS_EX_TRANSPARENT, GWL_EXSTYLE = 0x20, -20
 HWND_MESSAGE = -3
-WM_HOTKEY, WM_INPUT = 0x0312, 0x00FF
+WM_CLOSE, WM_HOTKEY, WM_INPUT = 0x0010, 0x0312, 0x00FF
 WM_KEYDOWN, WM_SYSKEYDOWN = 0x100, 0x104
 RID_INPUT = 0x10000003
 RIM_TYPEKEYBOARD = 1
@@ -390,16 +390,38 @@ class RAWINPUT(ctypes.Structure):
     _fields_ = [("header", RAWINPUTHEADER), ("data", _Data)]
 
 
-class MsgWindow:
-    """A message-only window with its own wndproc: Ctrl+Alt+O (RegisterHotKey) and Alt
-    presses (raw keyboard input, RIDEV_INPUTSINK) reach the overlay as messages - no polling."""
+class MsgWindow(threading.Thread):
+    """A message-only window with its own wndproc, on its own thread: Ctrl+Alt+O
+    (RegisterHotKey) and Alt presses (raw keyboard input, RIDEV_INPUTSINK) arrive as
+    messages and are handed to the UI thread through `root.after` - no polling, and no
+    Python code runs inside the Tk thread's message dispatch (that combination kills the
+    interpreter: Tk's loop dispatches with the GIL released and the thread state detached,
+    and a ctypes callback there tears the state down - "PyEval_RestoreThread" fatal error)."""
 
     def __init__(self, on_hotkey, on_alt):
+        super().__init__(name="miniosd-msg", daemon=True)
         self.on_hotkey, self.on_alt = on_hotkey, on_alt
         self.hwnd = None
         self.hotkey_ok = False
         self.rawinput_ok = False
-        self._proc = WNDPROC(self._wndproc)
+        self.ready = threading.Event()
+        self._proc = WNDPROC(self._wndproc)        # keep the trampoline alive
+
+    def run(self):
+        try:
+            self._create()
+        except Exception as e:
+            log(f"message window creation failed: {e!r}")
+        finally:
+            self.ready.set()
+        if not self.hwnd:
+            return
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), self.hwnd, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    def _create(self):
         class WNDCLASS(ctypes.Structure):
             _fields_ = [("style", wt.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
                         ("cbWndExtra", ctypes.c_int), ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON),
@@ -428,6 +450,10 @@ class MsgWindow:
         self.rawinput_ok = bool(user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)))
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_CLOSE:
+            user32.DestroyWindow(hwnd)
+            user32.PostQuitMessage(0)
+            return 0
         if msg == WM_HOTKEY and wparam == HOTKEY_ID:
             try:
                 self.on_hotkey()
@@ -446,11 +472,10 @@ class MsgWindow:
                     pass
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
-    def close(self):
-        if self.hwnd:
-            user32.UnregisterHotKey(self.hwnd, HOTKEY_ID)
-            user32.DestroyWindow(self.hwnd)
-
+    def stop(self):
+        if self.hwnd and self.is_alive():
+            user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
+            self.join(timeout=2)
 
 # ----------------------------------------------------------------- overlay window
 
@@ -547,7 +572,10 @@ class Overlay:
         self.set_click_through(not self.alt_down)
         if self.msg is None:
             try:
-                self.msg = MsgWindow(lambda: self.root.after(0, self.show_now), self.on_alt)
+                self.msg = MsgWindow(lambda: self.root.after(0, self.show_now),
+                                     lambda down: self.root.after(0, self.on_alt, down))
+                self.msg.start()
+                self.msg.ready.wait(timeout=5)
                 if not self.msg.hotkey_ok:
                     log("hotkey Ctrl+Alt+O is taken by another program")
                 if not self.msg.rawinput_ok:
@@ -583,6 +611,10 @@ class Overlay:
         if alt != self.alt_down:
             self.on_alt(alt)
         self.root.after(100, self.poll_alt_fallback)
+
+    def stop(self):
+        if self.msg:
+            self.msg.stop()
 
     def update(self, values, series, metrics_text):
         for name, (text, colour) in values.items():
@@ -680,8 +712,7 @@ class Overlay:
         c.bind("<Double-ButtonPress-1>", lambda ev: self.quit())
 
     def quit(self):
-        if self.msg:
-            self.msg.close()
+        self.stop()
         self.root.destroy()
 
 
@@ -736,6 +767,7 @@ def run_window(root, gpu, cpu, metrics, cp, hook=None):
 
     root.after(INTERVAL_MS, tick)
     root.mainloop()
+    ov.stop()
 
 
 def main():
@@ -809,6 +841,8 @@ def selftest():
     print("linespace:", f.metrics("linespace"), "width of '16376/16376 MiB 100%':", f.measure("16376/16376 MiB 100%"))
     alt_events = []
     mw = MsgWindow(lambda: None, lambda down: alt_events.append(down))
+    mw.start()
+    mw.ready.wait(timeout=5)
     print("hotkey Ctrl+Alt+O registered:", mw.hotkey_ok, "| raw keyboard input registered:", mw.rawinput_ok)
     # feed the wndproc a synthetic WM_INPUT for Alt down / up
     kb = RAWINPUT()
@@ -829,7 +863,7 @@ def selftest():
     mw._wndproc(mw.hwnd, WM_INPUT, 0, ctypes.addressof(raw))
     user32.GetRawInputData = real_get
     print("Alt down/up from WM_INPUT:", alt_events, "(expected [True, False])")
-    mw.close()
+    mw.stop()
     steps = [HIDE_STEPS[min(i, len(HIDE_STEPS) - 1)] for i in range(4)]
     print("hide steps:", steps, "(1 min, 30 min, 3 h, 3 h)")
     low_priority()

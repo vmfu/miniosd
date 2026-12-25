@@ -37,10 +37,11 @@ python install.py
 ```
 
 `install.py` copies `miniosd.pyw` to `%LOCALAPPDATA%\MiniOSD` and registers a per-user
-scheduled task that starts it at logon in a hidden console (`conhost --headless`, no
-administrator rights needed, no execution time limit, three restarts a minute apart).
-`python install.py --status` shows the task and the running instance, `--uninstall` removes
-both (the config in `%APPDATA%\MiniOSD` stays).
+scheduled task that starts it at logon with `pythonw.exe` (no console window, no administrator
+rights needed, no execution time limit, three restarts a minute apart when the process dies -
+`pythonw` is used because a console host swallows the exit code and the restart would never
+fire). `python install.py --status` shows the task and the running instance, `--uninstall`
+removes both (the config in `%APPDATA%\MiniOSD` stays).
 
 To run it by hand without installing: `python miniosd.pyw` (a console window comes with it).
 
