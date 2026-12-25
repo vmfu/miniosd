@@ -4,7 +4,8 @@ A tiny performance overlay for Windows with an NVIDIA GPU: GPU load, VRAM, clock
 temperature, CPU load and RAM, plus an optional metrics line scraped from an HTTP endpoint
 (for a `llama.cpp` server: decode t/s, draft acceptance, tau). Transparent background, two or
 three lines in the top-right corner, values painted on a blue-to-red scale, 60-second
-sparklines. It never blocks clicks and hides itself over full-screen games.
+sparklines for GPU load, VRAM fill, CPU load and RAM fill. It never blocks clicks and hides
+itself over full-screen games.
 
 ![MiniOSD](docs/screenshot.png)
 

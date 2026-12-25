@@ -2,7 +2,7 @@
 a fully transparent background: GPU / VRAM / clock / power / temperature, CPU / RAM, and an
 optional metrics line read from an HTTP endpoint (for a llama.cpp server: decode t/s, tau,
 acceptance). Everything is drawn on a Canvas in the Bahnschrift font, each value in its own
-right-aligned cell, with 60-second sparklines for GPU load, VRAM fill and CPU load.
+right-aligned cell, with 60-second sparklines for GPU load, VRAM fill, CPU load and RAM fill.
 
 Sensors are read in-process: NVIDIA NVML (the nvidia-smi backend), GetSystemTimes and
 GlobalMemoryStatusEx; the metrics line is scraped by a low-priority background thread (one
@@ -32,7 +32,7 @@ Launch without a console: pythonw.exe <this file>; install.py registers it as a 
   --selftest        font, icon, tray window, hotkey, priority, click-through toggle, metrics
   --bench SECONDS   run the real overlay for SECONDS and print tick cadence and CPU cost
 """
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 import colorsys
 import configparser
@@ -375,7 +375,7 @@ def build_frame(gpu, cpu, metrics, first=False):
         "cpu": (f"{cpu_pct:3.0f}%", heat(scale(cpu_pct, 0, 100))),
         "ram": (f"{used:5d}/{total} MiB {load:3d}%", heat(load / 100.0)),
     }
-    series = {"util": g["util"], "vram": pct, "cpu": cpu_pct}
+    series = {"util": g["util"], "vram": pct, "cpu": cpu_pct, "ram": load}
     return values, series, metrics.text
 
 
@@ -605,11 +605,11 @@ class Overlay:
         self.pad = 6
         y1, y2, y3 = self.pad, self.pad + self.line_h, self.pad + 2 * self.line_h
         x = self._row(y1, [("GPU ", None), ("util", "util"), ("spark", "util"),
-                           ("vram", "vram"), ("spark", "vram"),
+                           ("VRAM ", None), ("vram", "vram"), ("spark", "vram"),
                            ("clock", "clock"), ("power", "power"), ("temp", "temp")])
         self.w1 = x
         x = self._row(y2, [("CPU ", None), ("cpu", "cpu"), ("spark", "cpu"),
-                           ("RAM ", None), ("ram", "ram")])
+                           ("RAM ", None), ("ram", "ram"), ("spark", "ram")])
         self.w2 = x
         self.items["metrics"] = self.canvas.create_text(self.pad, y3 + self.line_h / 2, anchor="w",
                                                         text="", fill=NEUTRAL, font=FONT)
